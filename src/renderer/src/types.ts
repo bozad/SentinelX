@@ -23,6 +23,7 @@ export interface Settings {
   alwaysOnTop: boolean
   maxAgeMinutes: number | null
   hasApiKey: boolean
+  apiProvider: 'twitterapi' | 'xquik'
   autoScroll: boolean
   pollingIntervalMs: number
   adaptiveSlowdown: boolean
@@ -39,6 +40,7 @@ declare global {
       setMaxAge: (val: number | null) => Promise<void>
       setAutoScroll: (val: boolean) => Promise<void>
       setPollingInterval: (val: number) => Promise<void>
+      setApiProvider: (val: 'twitterapi' | 'xquik') => Promise<void>
       addAccount: (handle: string) => Promise<{ accounts: string[] }>
       removeAccount: (handle: string) => Promise<{ accounts: string[] }>
       saveApiKey: (key: string) => Promise<{ success: boolean }>

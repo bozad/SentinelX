@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('api', {
   setMaxAge: (val: number | null) => ipcRenderer.invoke('settings:setMaxAge', val),
   setAutoScroll: (val: boolean) => ipcRenderer.invoke('settings:setAutoScroll', val),
   setPollingInterval: (val: number) => ipcRenderer.invoke('settings:setPollingInterval', val),
+  setApiProvider: (val: 'twitterapi' | 'xquik') => ipcRenderer.invoke('settings:setApiProvider', val),
 
   setAdaptiveSlowdown: (val: boolean) => ipcRenderer.invoke('settings:setAdaptiveSlowdown', val),
 
@@ -63,4 +64,3 @@ export interface FeedItem {
   isRetweet: boolean
   photos: string[]
 }
-

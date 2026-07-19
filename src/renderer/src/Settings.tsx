@@ -6,6 +6,8 @@ interface Props {
   onUpdate: (updated: Partial<SettingsType>) => void
 }
 
+type ApiProvider = SettingsType['apiProvider']
+
 export default function Settings({ settings, onUpdate }: Props) {
   const [accounts, setAccounts] = useState<string[]>(settings.accounts)
   const [newHandle, setNewHandle] = useState('')
@@ -16,11 +18,13 @@ export default function Settings({ settings, onUpdate }: Props) {
   const [autoScroll, setAutoScroll] = useState(settings.autoScroll)
   const [pollingIntervalMs, setPollingIntervalMs] = useState(settings.pollingIntervalMs)
   const [adaptiveSlowdown, setAdaptiveSlowdown] = useState(settings.adaptiveSlowdown)
+  const [apiProvider, setApiProvider] = useState<ApiProvider>(settings.apiProvider)
   const [hasApiKey, setHasApiKey] = useState(settings.hasApiKey)
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [keyStatus, setKeyStatus] = useState<string | null>(null)
 
   useEffect(() => { setHasApiKey(settings.hasApiKey) }, [settings.hasApiKey])
+  useEffect(() => { setApiProvider(settings.apiProvider) }, [settings.apiProvider])
 
   async function addAccount() {
     const handle = newHandle.trim()
@@ -73,6 +77,12 @@ export default function Settings({ settings, onUpdate }: Props) {
     onUpdate({ adaptiveSlowdown: val })
   }
 
+  async function handleApiProvider(val: ApiProvider) {
+    setApiProvider(val)
+    await window.api.setApiProvider(val)
+    onUpdate({ apiProvider: val })
+  }
+
   async function handleMaxAge(val: number | null) {
     setMaxAge(val)
     await window.api.setMaxAge(val)
@@ -85,11 +95,11 @@ export default function Settings({ settings, onUpdate }: Props) {
     const result = await window.api.saveApiKey(key)
     if (result.success) {
       setHasApiKey(true)
-      setApiKeyInput('') // clear from memory — key is now in main process only
+      setApiKeyInput('') // clear from memory after the main process stores it
       setKeyStatus(null)
       onUpdate({ hasApiKey: true })
     } else {
-      setKeyStatus('Failed to save key — try again.')
+      setKeyStatus('Failed to save key - try again.')
     }
   }
 
@@ -240,14 +250,33 @@ export default function Settings({ settings, onUpdate }: Props) {
         </div>
       </section>
 
+      {/* API Provider */}
+      <section className="settings-section">
+        <h2 className="settings-heading">API Provider</h2>
+        <div className="flex gap-1 flex-wrap">
+          {([
+            ['twitterapi', 'TwitterAPI.io'],
+            ['xquik', 'Xquik']
+          ] as [ApiProvider, string][]).map(([provider, label]) => (
+            <button
+              key={provider}
+              className={`age-btn ${apiProvider === provider ? 'age-btn--active' : ''}`}
+              onClick={() => handleApiProvider(provider)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </section>
+
       {/* API Key */}
       <section className="settings-section">
-        <h2 className="settings-heading">twitterapi.io Key</h2>
+        <h2 className="settings-heading">{apiProvider === 'xquik' ? 'Xquik Key' : 'twitterapi.io Key'}</h2>
         {hasApiKey ? (
           <div>
             <p className="text-xs text-green-400 mb-2 flex items-center gap-1.5">
               <span className="live-dot" style={{ width: 6, height: 6 }} />
-              API key saved — polling active
+              API key saved - polling active
             </p>
             <button className="settings-btn settings-btn--danger" onClick={handleClearKey}>
               Remove Key
@@ -255,7 +284,9 @@ export default function Settings({ settings, onUpdate }: Props) {
           </div>
         ) : (
           <div className="flex flex-col gap-2">
-            <p className="text-xs text-gray-500">Get your key at twitterapi.io/dashboard</p>
+            <p className="text-xs text-gray-500">
+              {apiProvider === 'xquik' ? 'Use an Xquik API key.' : 'Get your key at twitterapi.io/dashboard'}
+            </p>
             <input
               type="password"
               className="settings-input"
