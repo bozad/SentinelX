@@ -4,6 +4,7 @@ import { join } from 'path'
 import Store from 'electron-store'
 import { getRecentTweets, flushTweetCache } from './db'
 import { startPolling, stopPolling, pausePolling, resumePolling, updateAccounts, updateInterval, setAdaptiveSlowdown } from './poller'
+import type { ApiProvider } from './poller'
 import { log, getLogFilePath, subscribeToLogs } from './logger'
 
 interface StoreSchema {
@@ -17,11 +18,13 @@ interface StoreSchema {
   lastPollTime: string | null
   windowBounds: { x: number; y: number; width: number; height: number }
   apiKeyBlob: string | null
+  apiProvider: ApiProvider
   autoScroll: boolean
   adaptiveSlowdown: boolean
 }
 
 const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/
+const API_PROVIDERS: ApiProvider[] = ['twitterapi', 'xquik']
 
 function isSafeUrl(url: string): boolean {
   try {
@@ -40,6 +43,10 @@ function clamp(val: unknown, min: number, max: number): number | null {
 
 function isStringArray(val: unknown): val is string[] {
   return Array.isArray(val) && val.every((v) => typeof v === 'string')
+}
+
+function isApiProvider(val: unknown): val is ApiProvider {
+  return typeof val === 'string' && API_PROVIDERS.includes(val as ApiProvider)
 }
 
 let store: Store<StoreSchema>
@@ -70,6 +77,7 @@ function getStore(): Store<StoreSchema> {
         lastPollTime: null,
         windowBounds: { x: 100, y: 100, width: 420, height: 700 },
         apiKeyBlob: null,
+        apiProvider: 'twitterapi',
         autoScroll: true,
         adaptiveSlowdown: true
       }
@@ -97,6 +105,20 @@ function loadApiKey(): string | null {
 
 function clearApiKey(): void {
   getStore().set('apiKeyBlob', null)
+}
+
+function startPollingFromStore(apiKey: string, initialSince: Date): void {
+  const s = getStore()
+  startPolling({
+    accounts: s.get('accounts'),
+    intervalMs: s.get('pollingIntervalMs'),
+    apiKey,
+    apiProvider: s.get('apiProvider'),
+    initialSince,
+    onNewTweet: (tweet) => win?.webContents.send('feed:item', tweet),
+    onError: (msg) => win?.webContents.send('feed:error', msg),
+    onPollComplete: (t) => getStore().set('lastPollTime', t.toISOString())
+  })
 }
 
 let win: BrowserWindow | null = null
@@ -199,19 +221,10 @@ app.whenReady().then(async () => {
 
     const apiKey = loadApiKey()
     if (apiKey && s.get('accounts').length > 0) {
-      log('INFO', 'API key found — starting polling')
-      startPolling({
-        accounts: s.get('accounts'),
-        intervalMs: s.get('pollingIntervalMs'),
-        apiKey,
-        // Backfill last 30 minutes on startup.
-        initialSince: new Date(Date.now() - 30 * 60_000),
-        onNewTweet: (tweet) => win?.webContents.send('feed:item', tweet),
-        onError: (msg) => win?.webContents.send('feed:error', msg),
-        onPollComplete: (t) => getStore().set('lastPollTime', t.toISOString())
-      })
+      log('INFO', 'API key found - starting polling')
+      startPollingFromStore(apiKey, new Date(Date.now() - 30 * 60_000))
     } else if (!apiKey) {
-      log('INFO', 'No API key saved — enter one in Settings to start polling')
+      log('INFO', 'No API key saved - enter one in Settings to start polling')
     }
   })
 
@@ -223,7 +236,7 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => {
   // On macOS apps conventionally stay running until the user quits explicitly.
   if (process.platform !== 'darwin') {
-    log('INFO', 'App closing — flushing tweet cache')
+    log('INFO', 'App closing - flushing tweet cache')
     flushTweetCache()
     stopPolling()
     app.exit(0)
@@ -237,7 +250,7 @@ app.on('before-quit', () => {
   }
 
   if (process.platform === 'darwin') {
-    log('INFO', 'App closing — flushing tweet cache')
+    log('INFO', 'App closing - flushing tweet cache')
     flushTweetCache()
     stopPolling()
   }
@@ -254,6 +267,7 @@ ipcMain.handle('settings:get', () => {
     maxAgeMinutes: s.get('maxAgeMinutes'),
     pollingIntervalMs: s.get('pollingIntervalMs'),
     hasApiKey: loadApiKey() !== null,
+    apiProvider: s.get('apiProvider'),
     autoScroll: s.get('autoScroll'),
     adaptiveSlowdown: s.get('adaptiveSlowdown')
   }
@@ -291,7 +305,7 @@ ipcMain.handle('settings:setMaxAge', (_, val: unknown) => {
 })
 
 // Layer 1 of 2: IPC clamps to [1min, 60min] before storing or using.
-// Layer 2 is inside startPolling itself — see poller.ts MIN_INTERVAL_MS.
+// Layer 2 is inside startPolling itself - see poller.ts MIN_INTERVAL_MS.
 // Note: only updates the interval, does NOT restart polling (no free immediate poll).
 ipcMain.handle('settings:setPollingInterval', (_, val: unknown) => {
   const v = clamp(val, 60_000, 3_600_000)
@@ -304,6 +318,17 @@ ipcMain.handle('settings:setKeywords', (_, keywords: unknown) => {
   if (!isStringArray(keywords)) return
   const safe = keywords.slice(0, 30).map((k) => k.slice(0, 50))
   getStore().set('keywords', safe)
+})
+
+ipcMain.handle('settings:setApiProvider', (_, val: unknown) => {
+  if (!isApiProvider(val)) return
+  const s = getStore()
+  s.set('apiProvider', val)
+  const apiKey = loadApiKey()
+  if (apiKey && s.get('accounts').length > 0) {
+    stopPolling()
+    startPollingFromStore(apiKey, new Date(Date.now() - 30 * 60_000))
+  }
 })
 
 ipcMain.handle('accounts:add', (_, handle: unknown) => {
@@ -338,25 +363,17 @@ ipcMain.handle('auth:saveApiKey', async (_e, key: unknown) => {
   stopPolling()
   const s = getStore()
   if (s.get('accounts').length > 0) {
-    startPolling({
-      accounts: s.get('accounts'),
-      intervalMs: s.get('pollingIntervalMs'),
-      apiKey: trimmed,
-      // Backfill a short window after key save to catch tweets posted moments earlier.
-      initialSince: new Date(Date.now() - 30 * 60_000),
-      onNewTweet: (tweet) => win?.webContents.send('feed:item', tweet),
-      onError: (msg) => win?.webContents.send('feed:error', msg),
-      onPollComplete: (t) => getStore().set('lastPollTime', t.toISOString())
-    })
+    // Backfill a short window after key save to catch tweets posted moments earlier.
+    startPollingFromStore(trimmed, new Date(Date.now() - 30 * 60_000))
   }
-  log('INFO', 'API key saved — polling (re)started')
+  log('INFO', 'API key saved - polling restarted')
   return { success: true }
 })
 
 ipcMain.handle('auth:clearApiKey', () => {
   clearApiKey()
   stopPolling()
-  log('INFO', 'API key cleared — polling stopped')
+  log('INFO', 'API key cleared - polling stopped')
   return { success: true }
 })
 

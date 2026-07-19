@@ -9,11 +9,11 @@ let paused = false
 let consecutiveEmptyPolls = 0
 let adaptiveSlowdownEnabled = true
 
-const MIN_INTERVAL_MS = 60_000  // hard floor — cannot be bypassed
+const MIN_INTERVAL_MS = 60_000  // hard floor, cannot be bypassed
 const FETCH_TIMEOUT_MS = 30_000 // abort hung requests after 30s
-const MAX_PAGES = 10            // credit safety cap — stop paginating after 10 pages
+const MAX_PAGES = 10            // credit safety cap, stop paginating after 10 pages
 const POLL_OVERLAP_MS = 2 * 60_000 // overlap window to tolerate API indexing delays
-const PAGE_DELAY_MS = 5_100    // free-tier rate limit: 1 req/5s — delay between pages
+const PAGE_DELAY_MS = 5_100    // free-tier rate limit: 1 req/5s, delay between pages
 // Slow interval = 5× the configured interval, capped at 30 min.
 // This keeps the slowdown proportional: 1min→5min, 3.5min→17.5min, 5min→25min.
 // Short intervals (≤2min) require 4 consecutive empty polls before slowing down;
@@ -22,10 +22,15 @@ function emptyThreshold(intervalMs: number): number {
   return intervalMs <= 120_000 ? 4 : 3
 }
 
+export type ApiProvider = 'twitterapi' | 'xquik'
+
+const DEFAULT_API_PROVIDER: ApiProvider = 'twitterapi'
+
 export interface PollConfig {
   accounts: string[]
   intervalMs: number
   apiKey: string
+  apiProvider?: ApiProvider
   initialSince?: Date
   onNewTweet: (tweet: TweetRow) => void
   onError: (msg: string) => void
@@ -53,40 +58,76 @@ function clearCountdownTimer(): void {
 
 interface ApiTweet {
   id: string
-  url: string
+  url?: string
   text: string
-  retweetCount: number
-  replyCount: number
-  likeCount: number
-  viewCount: number
-  createdAt: string
-  isReply: boolean
-  retweeted_tweet: object | null
-  author: { userName: string; name: string }
+  retweetCount?: number
+  replyCount?: number
+  likeCount?: number
+  viewCount?: number
+  createdAt?: string
+  isReply?: boolean
+  retweeted_tweet?: object | null
+  media?: { type?: string; mediaUrl?: string }[]
+  author?: { userName?: string; username?: string; name?: string }
 }
 
 function apiTweetToRow(t: ApiTweet): TweetRow {
-  const ts = Math.floor(new Date(t.createdAt).getTime() / 1000)
+  const createdAt = t.createdAt ?? new Date().toISOString()
+  const ts = Math.floor(new Date(createdAt).getTime() / 1000)
+  const userName = t.author?.userName ?? t.author?.username ?? 'unknown'
+  const name = t.author?.name ?? userName
+  const photos = (t.media ?? [])
+    .flatMap((item) => item.type === 'photo' && item.mediaUrl ? [item.mediaUrl] : [])
   return {
     id: t.id,
-    handle: `@${t.author.userName}`,
-    name: t.author.name,
+    handle: `@${userName}`,
+    name,
     text: t.text,
     timestamp: ts,
-    created_at: new Date(t.createdAt).toISOString(),
-    url: t.url,
-    likes: t.likeCount,
-    retweets: t.retweetCount,
-    replies: t.replyCount,
-    views: t.viewCount,
-    isReply: t.isReply,
+    created_at: new Date(createdAt).toISOString(),
+    url: t.url ?? `https://x.com/${userName}/status/${t.id}`,
+    likes: t.likeCount ?? 0,
+    retweets: t.retweetCount ?? 0,
+    replies: t.replyCount ?? 0,
+    views: t.viewCount ?? 0,
+    isReply: t.isReply ?? false,
     isRetweet: t.retweeted_tweet != null,
-    photos: []
+    photos
   }
 }
 
 function toQueryDate(d: Date): string {
   return d.toISOString().replace('T', '_').replace(/\.\d{3}Z$/, '_UTC')
+}
+
+function accountQuery(accounts: string[]): string {
+  const fromParts = accounts.map(h => `from:${h}`).join(' OR ')
+  return `(${fromParts})`
+}
+
+function providerName(provider: ApiProvider): string {
+  return provider === 'xquik' ? 'Xquik' : 'TwitterAPI.io'
+}
+
+function buildSearchUrl(provider: ApiProvider, query: string, since: Date, cursor?: string): string {
+  if (provider === 'xquik') {
+    const params = new URLSearchParams({
+      q: query,
+      queryType: 'Latest',
+      limit: '100',
+      sinceTime: since.toISOString()
+    })
+    if (cursor) params.set('cursor', cursor)
+    return `https://xquik.com/api/v1/x/tweets/search?${params}`
+  }
+
+  const urlParts = [`query=${encodeURIComponent(query)}`, `queryType=Latest`]
+  if (cursor) urlParts.push(`cursor=${encodeURIComponent(cursor)}`)
+  return `https://api.twitterapi.io/twitter/tweet/advanced_search?${urlParts.join('&')}`
+}
+
+function authHeaders(provider: ApiProvider, apiKey: string): Record<string, string> {
+  return provider === 'xquik' ? { 'x-api-key': apiKey } : { 'X-API-Key': apiKey }
 }
 
 async function pollAll(): Promise<void> {
@@ -95,15 +136,18 @@ async function pollAll(): Promise<void> {
   const now = new Date()
   const sinceBase = lastCheckTime ?? new Date(Date.now() - 60 * 60 * 1000)
   const since = new Date(Math.max(0, sinceBase.getTime() - POLL_OVERLAP_MS))
+  const provider = config.apiProvider ?? DEFAULT_API_PROVIDER
 
-  const fromParts = config.accounts.map(h => `from:${h}`).join(' OR ')
-  const query = lastTweetId
-    ? `(${fromParts}) since_id:${lastTweetId}`
-    : `(${fromParts}) since:${toQueryDate(since)}`
+  const baseQuery = accountQuery(config.accounts)
+  const query = provider === 'twitterapi' && lastTweetId
+    ? `${baseQuery} since_id:${lastTweetId}`
+    : provider === 'twitterapi'
+      ? `${baseQuery} since:${toQueryDate(since)}`
+      : baseQuery
 
   const slow = consecutiveEmptyPolls >= emptyThreshold(config.intervalMs)
-  const queryMode = lastTweetId ? `since_id:${lastTweetId}` : `since:${toQueryDate(since)}`
-  log('INFO', `Polling ${config.accounts.length} accounts (${queryMode}${slow ? ', slow mode' : ''})`)
+  const queryMode = provider === 'twitterapi' && lastTweetId ? `since_id:${lastTweetId}` : `since:${toQueryDate(since)}`
+  log('INFO', `Polling ${config.accounts.length} accounts via ${providerName(provider)} (${queryMode}${slow ? ', slow mode' : ''})`)
 
   const allTweets: ApiTweet[] = []
   let cursor: string | undefined
@@ -112,16 +156,14 @@ async function pollAll(): Promise<void> {
   while (pages < MAX_PAGES) {
     if (pages > 0) await new Promise(r => setTimeout(r, PAGE_DELAY_MS))
 
-    const urlParts = [`query=${encodeURIComponent(query)}`, `queryType=Latest`]
-    if (cursor) urlParts.push(`cursor=${encodeURIComponent(cursor)}`)
-    const url = `https://api.twitterapi.io/twitter/tweet/advanced_search?${urlParts.join('&')}`
+    const url = buildSearchUrl(provider, query, since, cursor)
 
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
 
     let res: Response
     try {
-      res = await fetch(url, { headers: { 'X-API-Key': config.apiKey }, signal: controller.signal })
+      res = await fetch(url, { headers: authHeaders(provider, config.apiKey), signal: controller.signal })
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e)
       log('ERROR', `Poll failed: ${msg}`)
@@ -132,14 +174,14 @@ async function pollAll(): Promise<void> {
     }
 
     if (res.status === 429) {
-      log('WARN', 'Rate limited (429) — stopping pagination early, will resume next poll')
+      log('WARN', 'Rate limited (429) - stopping pagination early, will resume next poll')
       break
     }
 
     if (!res.ok) {
       let body = ''
       try { body = await res.text() } catch { /* ignore */ }
-      log('ERROR', `HTTP ${res.status} — ${body.slice(0, 200)}`)
+      log('ERROR', `HTTP ${res.status} - ${body.slice(0, 200)}`)
       config.onError(`HTTP ${res.status}`)
       return
     }
@@ -235,7 +277,7 @@ export function startPolling(cfg: PollConfig): void {
   lastCheckTime = cfg.initialSince ?? null
   // Layer 2 of 2: enforce minimum regardless of what the caller passes.
   config = { ...cfg, intervalMs: Math.max(MIN_INTERVAL_MS, cfg.intervalMs) }
-  log('INFO', `Polling started — ${config.accounts.length} accounts, interval ${config.intervalMs}ms, since=${lastCheckTime?.toISOString() ?? 'last 1h'}`)
+  log('INFO', `Polling started - ${config.accounts.length} accounts, interval ${config.intervalMs}ms, provider=${providerName(config.apiProvider ?? DEFAULT_API_PROVIDER)}, since=${lastCheckTime?.toISOString() ?? 'last 1h'}`)
   schedulePoll(0)
 }
 
